@@ -1,0 +1,44 @@
+name: Publicar FM1 Workbench
+on:
+  push:
+    branches: [desarrollo]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fm1-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compilar solo la web
+        shell: powershell
+        env:
+          FM1_SOURCE_URL: https://github.com/${{ github.repository }}/archive/${{ github.sha }}.zip
+        run: .\build.bat --web
+      - name: Probar secuenciador y simulador
+        run: node --test tests/drum-grid.test.js tests/i18n-uk.test.js tests/undo-tags.test.js
+      - uses: actions/upload-pages-artifact@v5.0.1
+        with:
+          path: build/preview
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5.0.1
