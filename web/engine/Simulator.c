@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
+/* Modified 2026-12-21: expose drum lanes to the browser editor. */
 /* Browser platform adapter: in-memory display, storage and MIDI input. */
 #include "fm_patch.h"
 #include "internal.h"
@@ -286,7 +287,7 @@ EXPORT("sim_preset") int sim_preset(unsigned slot)
 }
 extern const char *groove_screen_web_knobs(void);
 extern unsigned groove_screen_web_first(void);
-extern int groove_screen_web_step(unsigned step, unsigned toggle);
+extern int groove_screen_web_step(unsigned step, unsigned toggle, unsigned lane);
 extern const void *groove_screen_web_targets(void);
 extern unsigned groove_screen_web_target_count(void), groove_screen_web_context(void), groove_screen_web_mask(void);
 extern int groove_screen_web_adjust(unsigned context, unsigned action, unsigned index, unsigned owner, int delta);
@@ -307,10 +308,14 @@ EXPORT("sim_lcd") int sim_lcd(unsigned context, unsigned action, unsigned index,
 }
 EXPORT("sim_knobs") const char *sim_knobs(void) { return groove_screen_web_knobs(); }
 EXPORT("sim_step_first") unsigned sim_step_first(void) { return groove_screen_web_first(); }
-EXPORT("sim_step") int sim_step(unsigned step, unsigned toggle)
+EXPORT("sim_pads") unsigned sim_pads(unsigned track)
+{
+    return track < GROOVE_TRACKS ? groove_pad_count(track) : 0;
+}
+EXPORT("sim_step") int sim_step(unsigned step, unsigned toggle, unsigned lane)
 {
     sim_release();
-    int result = groove_screen_web_step(step, toggle);
+    int result = groove_screen_web_step(step, toggle, lane);
     fm1_web_control(); return result;
 }
 EXPORT("sim_project_name") const char *sim_project_name(void)

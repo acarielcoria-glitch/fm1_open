@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
+/* Modified 2026-12-21: clickable drum grid and keyboard navigation. */
 /* Modified 2026-10-17: reserve the final flash sector during sample imports. */
 (() => {
   'use strict';
@@ -39,7 +40,7 @@
           case 'select': result=c.sim_select(message.track,message.source); break;
           case 'open': result=c.sim_open(message.page); if(result)throw Error('当前音源不支持此编辑页。'); break;
           case 'preset': result=c.sim_preset(message.index); break;
-          case 'step': result=c.sim_step(message.index,message.toggle?1:0); break;
+          case 'step': result=c.sim_step(message.index,message.toggle?1:0,message.lane||0); break;
           case 'lcd': result=c.sim_lcd(message.context,message.action,message.index,message.owner,message.delta); break;
           case 'midi':
             if (!message.data || message.data.length>1024) throw Error('MIDI 数据无效');
@@ -103,12 +104,13 @@
         const labels=new Uint8Array(c.memory.buffer,c.sim_knobs(),128);
         const bytes=new Uint8Array(c.memory.buffer,targets,count*64),words=new Int32Array(c.memory.buffer,targets,count*16);
         const first=c.sim_step_first(),context=c.sim_lcd_context(),mask=c.sim_lcd_mask();
+        const pads=message.state[1]===1?c.sim_pads(message.state[0]):0;
         // Retain decoded labels until their C bytes or edit context changes.
         // Copies own their memory and remain valid across WASM memory growth.
-        if(!this.screen||this.screen.first!==first||this.screen.context!==context||this.screen.mask!==mask||
+        if(!this.screen||this.screen.first!==first||this.screen.context!==context||this.screen.mask!==mask||this.screen.pads!==pads||
             !sameBytes(this.labels,labels)||!sameBytes(this.targets,bytes)){
           this.labels=labels.slice();this.targets=bytes.slice();
-          this.screen={first,context,mask,
+          this.screen={first,context,mask,pads,
             knobs:Array.from({length:4},(_,i)=>[0,1].map(field=>label(labels.subarray(i*32+field*16,i*32+field*16+16)))),
             targets:Array.from({length:count},(_,i)=>({
               rect:Array.from(words.subarray(i*16,i*16+4)),action:words[i*16+4],index:words[i*16+5],owner:words[i*16+6],
@@ -458,7 +460,7 @@
     lcdItems=new Map(items.map(item=>[lcdId(item),item]));
     if(lcdDialog.open){if(lcdItems.has(lcdEditing))lcdValue();else closeLcd();}
     const lengths=state[1]===0?state.subarray(209,217).join(','):state[209+state[0]];
-    const key=screen.context+':'+screen.first+':'+lengths+':'+items.map(item=>[lcdId(item),...item.rect].join(',')).join(';');
+    const key=screen.context+':'+screen.first+':'+screen.pads+':'+lengths+':'+items.map(item=>[lcdId(item),...item.rect].join(',')).join(';');
     const host=$('sim-lcd-targets');
     if(key!==lcdKey){
       lcdKey=key;host.replaceChildren();
@@ -480,7 +482,27 @@
       }else if(state[1]===1){
         const length=state[209+state[0]];
         for(let p=0;p<4;p++)if(p*16<length)target(8+p*57,50,53,14,'PAGE '+(p+1),()=>request('step',{index:p*16}));
-        for(let i=0;i<16;i++){
+        if(screen.pads){
+          const height=Math.floor(112/screen.pads);
+          for(let row=0;row<screen.pads;row++){
+            const lane=row+1,y=68+row*height;
+            target(4,y,34,height,'LANE '+lane,()=>request('step',{index:screen.first+(state[2]%16),lane}));
+            for(let i=0;i<16;i++){
+              const step=screen.first+i;if(step>=length)continue;
+              const button=target(40+i*12,y,12,height,'LANE '+lane+' / STEP '+(step+1),
+                ()=>request('step',{index:step,lane,toggle:true}));
+              button.dataset.gridCell=row*16+i;
+              button.tabIndex=-1;
+              button.addEventListener('keydown',event=>{
+                const dx={ArrowLeft:-1,ArrowRight:1}[event.code]||0;
+                const dy={ArrowUp:-1,ArrowDown:1}[event.code]||0;
+                if(!dx&&!dy)return;
+                event.preventDefault();event.stopPropagation();
+                if(i+dx>=0&&i+dx<16)host.querySelector('[data-grid-cell="'+((row+dy)*16+i+dx)+'"]')?.focus();
+              });
+            }
+          }
+        }else for(let i=0;i<16;i++){
           const step=screen.first+i;if(step>=length)continue;
           const cell=target(8+(i%4)*57,72+Math.floor(i/4)*29,53,25,'STEP '+(step+1),()=>request('step',{index:step,toggle:true}));
           cell.dataset.lcdStep=step;
@@ -504,6 +526,13 @@
       }
     }
     for(const cell of host.querySelectorAll('[data-lcd-step]'))cell.tabIndex=Number(cell.dataset.lcdStep)===state[2]?0:-1;
+    if(screen.pads){
+      const index=state[3]*16+state[2]%16;
+      const previous=host.querySelector('[data-grid-cell][tabindex="0"]');
+      if(previous&&Number(previous.dataset.gridCell)!==index)previous.tabIndex=-1;
+      const current=host.querySelector('[data-grid-cell="'+index+'"]');
+      if(current&&current.tabIndex!==0)current.tabIndex=0;
+    }
     for(const button of host.querySelectorAll('[data-lcd-edit]')){
       const item=lcdItems.get(button.dataset.lcdEdit);
       button.disabled=!ready||!item;

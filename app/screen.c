@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
+/* Modified 2026-12-21: drum grid, lane controls and pattern tools. */
 #include "instrument.h"
 #include "fm_patch.h"
 #include "version.h"
@@ -130,6 +131,7 @@ static const uint16_t colors[8] = {0x3c9f, 0x07bf, 0x4eae, 0x06d4, 0xac9f, 0xed1
 static const uint8_t white_keys[16] = {0, 2, 4, 6, 7, 9, 11, 12, 14, 16, 18, 19, 21, 23, 24, 26};
 /* FM1 EDIT key IDs 15,17,19,22,24,27,29,31,34,36 minus 14. */
 static const uint8_t edit_keys[10] = {1, 3, 5, 8, 10, 13, 15, 17, 20, 22};
+static unsigned lane_key(unsigned row) { return row == 10 ? 25 : edit_keys[row]; }
 static const struct fm_page {
     const char *title, *label[4];
     uint8_t parameter[4], per_operator;
@@ -150,13 +152,21 @@ static const char *const source_names[] = {"DX7 FM", "BASS 303", "DRUM 808", "PS
 static const char *const actions[] = {"STEP DETAILS", "RHYTHM / RECORD", "COPY STEP", "COPY PAGE", "COPY TRACK",
     "PASTE STEP", "PASTE PAGE", "PASTE TRACK", "CLEAR STEP", "CLEAR PAGE", "CLEAR TRACK",
     "REPEAT TO 32", "REPEAT TO 48", "REPEAT TO 64", "UNDO / REDO", "COPY TIMBRE", "PASTE TIMBRE",
-    "DX7 PATCH NAME", "BLUETOOTH / CLOCK", "STOP ALL / REWIND"};
-enum { ACTION_COUNT = sizeof actions / sizeof actions[0] };
+    "DX7 PATCH NAME", "BLUETOOTH / CLOCK", "STOP ALL / REWIND",
+    "BEAT", "RANDOM", "COOK", "EUCLID"};
+enum { ACTION_COUNT = sizeof actions / sizeof actions[0], BEAT = ACTION_COUNT - 4, RANDOM_BEAT, COOK, EUCLID };
+static unsigned eu_hits = 5, eu_steps = 16, eu_rot;
 static unsigned source_preview, action, action_confirm, tone_clip_ready;
 static struct groove_preset tone_clip;
 static uint32_t midi_seen[8], midi_until[8];
 static uint8_t midi_active[8];
 static unsigned track, cursor, selected_note = 60, drum, writing, page, fm_group, op;
+static unsigned action_count(void) { return groove_pad_count(track) ? ACTION_COUNT : BEAT; }
+static void select_lane(unsigned lane)
+{
+    drum = lane;
+    selected_note = groove_pad_note(track, lane);
+}
 static unsigned music_page, subpage_return, project_return, rec_before_press, effects_page;
 static unsigned seq_page, arp_page;
 static unsigned boot_active, boot_phase;
@@ -246,6 +256,7 @@ static uint32_t led_cache;
 static uint16_t button_led_cache;
 static struct groove_view frame_views[GROOVE_TRACKS];
 static uint8_t frame_step_notes[16], frame_effects[4];
+static uint16_t frame_hits[16];
 static uint8_t frame_patch[156];
 static struct groove_fm_controls frame_controls;
 static struct fm1_ble_device frame_devices[FM1_BLE_MAX_DEVICES];
@@ -618,6 +629,40 @@ static void sequence_length_adjust(int delta)
     groove_sequence_length_set(track, length);
     cursor %= groove_sequence_length(track);
 }
+/* Cache by column so playback only refreshes the previous and current step. */
+static void drum_grid(const struct groove_view *v, unsigned first, unsigned pads)
+{
+    unsigned h = 112 / pads;
+    unsigned shape = (track << 12) | (pads << 6) | drum;
+    if (cache->middle_shape != shape) {
+        cache->middle_shape = shape;
+        paint_fill(0, 66, 240, 118, BACK);
+        memset(cache->tile_cache, 0xff, sizeof cache->tile_cache);
+        for (unsigned r = 0; r < pads; ++r) {
+            unsigned y = 68 + r * h;
+            uint16_t bg = r == drum ? colors[track] : BACK;
+            paint_fill(4, y, 34, h - 1, bg);
+            text(6, y + (h - 7) / 2, groove_pad_label(track, r), 1, r == drum ? BACK : TEXT, bg);
+        }
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        unsigned x = 40 + i * 12, step = first + i;
+        unsigned head = v->playing && v->play_step == step;
+        uint32_t sig = frame_hits[i] | (head << 16) | ((step == cursor) << 17);
+        if (cache->tile_cache[i] == sig) continue;
+        cache->tile_cache[i] = sig;
+        paint_fill(x, 66, 12, 116, BACK);
+        for (unsigned r = 0; r < pads; ++r) {
+            unsigned y = 68 + r * h;
+            if (paint_rendering && (y >= paint_top + PAINT_ROWS || y + h <= paint_top)) continue;
+            unsigned hit = frame_hits[i] & (1U << r);
+            uint16_t bg = hit ? colors[track] : r == drum ? 0x426a : i % 4 ? PANEL : 0x29a6;
+            paint_fill(x, y, 10, h - 2, bg);
+            if (r == drum && step == cursor) frame(x, y, 10, h - 2, TEXT);
+            if (head) paint_fill(x, y, 2, h - 2, GREEN);
+        }
+    }
+}
 static __attribute__((noinline)) void steps(const struct groove_view *v)
 {
     if (paint_rendering && (paint_top >= 184 || paint_top + PAINT_ROWS <= 32)) return;
@@ -647,7 +692,17 @@ static __attribute__((noinline)) void steps(const struct groove_view *v)
             number(37 + p * 57, 54, p * 16 + 16, 2, 1, p == first / 16 ? BACK : DIM, bg);
         }
     }
-    uint64_t lane = groove_pad_count(track) != 0 ? groove_drum_steps(track, drum) : v->active_steps;
+    unsigned pads = groove_pad_count(track);
+    if (pads) {
+        drum_grid(v, first, pads);
+        return;
+    }
+    if (cache->middle_shape != 0) {
+        cache->middle_shape = 0;
+        paint_fill(0, 66, 240, 118, BACK);
+        memset(cache->tile_cache, 0xff, sizeof cache->tile_cache);
+    }
+    uint64_t lane = v->active_steps;
     for (unsigned i = 0; i < 16; ++i) {
         unsigned step = first + i;
         unsigned x = 8 + (i % 4) * 57, y = 72 + (i / 4) * 29;
@@ -668,8 +723,6 @@ static __attribute__((noinline)) void steps(const struct groove_view *v)
         char label[12];
         if (!on)
             strcpy(label, "-");
-        else if (groove_pad_count(track) != 0)
-            strcpy(label, "HIT");
         else
             note_name(frame_step_notes[i], label);
         text(x + 25, y + 14, label, 1, fg, bg);
@@ -1196,6 +1249,7 @@ static void leds(const struct groove_view *v, unsigned visible)
                 bits |= 1U << white_keys[i];
         if (v->playing && (v->play_step & ~15U) == first)
             bits ^= 1U << white_keys[v->play_step & 15U];
+        if (groove_pad_count(track) && drum < 11) bits |= 1U << lane_key(drum);
     } else if (visible == PRESET_BROWSER) {
         bits = 1U << white_keys[preset_slot];
     } else if (visible == MIX) {
@@ -1250,6 +1304,8 @@ static __attribute__((noinline)) void edit_page_draw(unsigned visible)
     if (!paint_rendering) {
         uint32_t sig = visible * 33U + action + (action_confirm << 8);
         sig = sig * 33U + cursor;
+        if (visible == ACTIONS)
+            sig = sig * 33U + (eu_hits | (eu_steps << 7) | (eu_rot << 14) | (drum << 20) | (track << 24));
         sig = sig * 33U + source_preview;
         sig = sig * 33U + (unsigned)source_result;
         for (unsigned i = 0; i < 7; ++i) sig = sig * 33U + groove_step_setting(track, cursor, i);
@@ -1288,15 +1344,26 @@ static __attribute__((noinline)) void edit_page_draw(unsigned visible)
             unsigned count = groove_edit_clipboard_count();
             text(154, 38, count == 1 ? "CLIP STEP" : count == 16 ? "CLIP PAGE" : count ? "CLIP TRACK" : "CLIP EMPTY", 1, DIM, BACK);
         }
-        unsigned first = action < 4 ? 0 : action > ACTION_COUNT - 5 ? ACTION_COUNT - 8 : action - 3;
+        unsigned count = action_count();
+        unsigned first = action < 4 ? 0 : action > count - 5 ? count - 8 : action - 3;
         for (unsigned i = 0; i < 8; ++i) {
             unsigned at = first + i, y = 57 + i * 19;
             uint16_t bg = at == action ? PANEL : BACK;
             paint_fill(6, y, 228, 17, bg);
             text(10, y + 5, actions[at], 1, at == action ? ACCENT : DIM, bg);
         }
-        text(8, 213, notice ? notice : "SELECT ACTION  SAVE EXECUTE", 1, TEXT, BACK);
-        text(8, 231, action_confirm ? "SAVE CONFIRM   HOME CANCEL" : "PRESETS STEP  OCT PAGE  SAVE DO", 1, DIM, BACK);
+        if (action == EUCLID) {
+            text(8, 213, "HITS    STEPS    ROT    LANE", 1, TEXT, BACK);
+            number(38, 213, eu_hits, 2, 1, ACCENT, BACK);
+            number(92, 213, eu_steps, 2, 1, ACCENT, BACK);
+            number(134, 213, eu_rot, 2, 1, ACCENT, BACK);
+            number(182, 213, drum + 1, 2, 1, ACCENT, BACK);
+        } else text(8, 213, notice ? notice : action >= BEAT ? "FULL LOOP  SELECT TOOL  SAVE APPLY"
+                                                            : "SELECT ACTION  SAVE EXECUTE", 1, TEXT, BACK);
+        text(8, 231, action_confirm ? "SAVE CONFIRM   HOME CANCEL"
+                    : action == EUCLID ? "K1-K4 ADJUST   SAVE APPLY"
+                    : action >= BEAT ? "HOLD SEQ + WHITE 5-8   SAVE APPLY"
+                    : "PRESETS STEP  OCT PAGE  SAVE DO", 1, DIM, BACK);
     } else if (visible == ARP_EDIT) {
         text(8, 40, "ARPEGGIATOR", 2, ACCENT, BACK);
         text(184, 40, "T", 2, colors[track], BACK);
@@ -1363,6 +1430,7 @@ static void draw_page_body(const struct fm1_ble_status *ble)
     unsigned visible = boot_active ? STARTUP : glo_down && glo_used ? MIX : page;
     if (visible != cache->shown_page) {
         cache->shown_page = visible;
+        cache->middle_shape = ~0U;
         paint_fill(0, 0, 240, 240, BACK);
         if (visible != STARTUP) paint_fill(0, 29, 240, 1, PANEL);
         cache->header_cache = cache->title_cache = cache->middle_cache = cache->hint_cache = cache->hold_cache = cache->seq_cache = ~0U;
@@ -1535,12 +1603,12 @@ static void draw_page_body(const struct fm1_ble_status *ble)
             else if (col == 1 && visible == OVERVIEW) {
                 label = "SOURCE";
                 strcpy(value, source_names[v->type]);
-            } else if (col == (visible == OVERVIEW ? 2U : 1U)) {
+            } else if (visible == STEPS && col == 1 && groove_pad_count(track)) {
+                label = "LANE";
+                decimal(value, drum + 1, 2);
+            } else if (col == (visible == OVERVIEW || groove_pad_count(track) ? 2U : 1U)) {
                 label = visible != OVERVIEW && step_follow && v->playing ? "PLAY" : "STEP";
                 decimal(value, step_follow && v->playing ? v->play_step + 1U : cursor + 1U, 2);
-            } else if (col == 2 && groove_pad_count(track) != 0) {
-                label = v->type == GROOVE_SAMPLE ? "SLOT" : "DRUM";
-                decimal(value, drum + 1, 2);
             } else if (col == 2)
                 note_name(selected_note, value);
             else if (v->clock_mode) {
@@ -1564,6 +1632,8 @@ static void draw_page_body(const struct fm1_ble_status *ble)
                        : visible == OVERVIEW && (previous_buttons & BUTTON(HOME))
                            ? "PRESETS SOURCE  EDIT PARAMETERS"
                        : visible == OVERVIEW ? "PRESETS PRESET  ALGO ENGINE"
+                       : visible == STEPS && groove_pad_count(track) && !seq_page
+                           ? "BLACK LANE  WHITE STEP  HOLD SEQ TOOLS"
                        : visible == STEPS    ? "PRESETS STEP  OCT PAGE  HOLD SEQ MORE"
                        : visible == MIX      ? "KEYS MUTE/SOLO  GLO / HOME BACK"
                        : visible == FM_EDIT  ? "BLACK OP  SELECT PAGE  EDIT BACK"
@@ -1627,6 +1697,7 @@ static void draw(const struct fm1_ble_status *ble)
             struct groove_view cell = {0};
             groove_get_view(track, first + i, &cell);
             frame_step_notes[i] = cell.step.note;
+            frame_hits[i] = cell.step.drums;
         }
     }
     if (visible == EFFECTS) {
@@ -1743,6 +1814,73 @@ static int preset_load(unsigned start, uint32_t now)
          * Sending Start again would rewind that clock and restart its ARP. */
         if (!view.playing && !post(0xfa, 0, 0, 1)) return -1;
     }
+    return 0;
+}
+/* Felucca-style tools, using FM1's native pad order and shared step velocity.
+ * Work on a copy and publish once so Undo restores the complete loop. */
+static uint32_t rhythm_seed = 1;
+static unsigned rhythm_random(unsigned n)
+{
+    rhythm_seed = rhythm_seed * 1664525U + 1013904223U;
+    return (rhythm_seed >> 8) % n;
+}
+static int drum_tool(unsigned tool, unsigned now)
+{
+    unsigned pads = groove_pad_count(track), length = groove_sequence_length(track);
+    if (!pads || drum >= pads || !length || length > GROOVE_STEPS ||
+        groove_track_role(track) != GROOVE_TRACK_NORMAL || groove_edit_recording()) return -1;
+    struct groove_step cells[GROOVE_STEPS];
+    groove_sequence_read(track, 0, cells, length);
+    unsigned hat = groove_source_type(track) == GROOVE_808 ? 10 : 6;
+    rhythm_seed ^= now;
+    if (tool == COOK) {
+        unsigned hits = 0;
+        for (unsigned i = 0; i < length; ++i)
+            for (unsigned bits = cells[i].drums; bits; bits &= bits - 1) ++hits;
+        unsigned changes = 1 + hits / 8;
+        for (unsigned k = 0; k < changes; ++k) {
+            unsigned i = rhythm_random(length), bit = 0;
+            for (unsigned j = 0; j < length && !bit; ++j) {
+                unsigned mask = cells[i].drums & ((1U << pads) - 1);
+                if (mask) {
+                    unsigned r = rhythm_random(pads);
+                    while (!(mask & (1U << r))) r = (r + 1) % pads;
+                    bit = 1U << r;
+                } else i = (i + 1) % length;
+            }
+            if (!bit) { cells[i].drums = 1U << hat; continue; }
+            unsigned dest = (i + (rhythm_random(2) ? 1 : length - 1)) % length;
+            if (!(cells[dest].drums & bit)) {
+                cells[dest].drums |= bit;
+                if ((i || bit != 1) && rhythm_random(3)) cells[i].drums &= ~bit;
+            } else if (i || bit != 1) cells[i].drums &= ~bit;
+            else cells[dest].drums &= ~bit;
+        }
+    } else for (unsigned i = 0; i < length; ++i) {
+        if (tool == EUCLID) {
+            unsigned pos = (i + eu_steps - eu_rot) % eu_steps;
+            unsigned bit = 1U << drum;
+            if (pos * eu_hits % eu_steps < eu_hits) cells[i].drums |= bit;
+            else cells[i].drums &= ~bit;
+        } else {
+            unsigned mask = i % 8 == 4 ? 2 : 0;
+            if (tool == BEAT) {
+                if (!(i % 4)) mask |= 1;
+                if (!(i % 2)) mask |= 1U << hat;
+            } else {
+                if (!(i % 16) || rhythm_random(100) < (i % 4 ? 10U : 65U)) mask |= 1;
+                if (!(i % 2) || !rhythm_random(4)) mask |= 1U << hat;
+                if (!rhythm_random(4)) mask |= 1U << (2 + rhythm_random(pads - 2));
+            }
+            cells[i].drums = (uint16_t)mask;
+            cells[i].note = 0;
+        }
+    }
+    for (unsigned i = 0; i < length; ++i)
+        if (cells[i].drums && !cells[i].velocity) cells[i].velocity = 100;
+    static unsigned serial;
+    groove_edit_checkpoint(0xd0000U + (++serial & 0xffffU));
+    groove_sequence_replace(track, 0, cells, length);
     return 0;
 }
 static void toggle_step(unsigned step)
@@ -1947,10 +2085,13 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
         (pressed & (BUTTON(SEQ) | BUTTON(EDIT)))) {
         if (!release_keys()) return 0;
         blocked_keys |= controls->keys;
+        if (action >= action_count()) action = 0;
         page = ACTIONS; action_confirm = 0; edit_down = seq_down = 0;
         goto controls_done;
     }
     if (seq_down && page == STEPS && now - seq_ms >= 600U) {
+        if (groove_pad_count(track)) action = BEAT;
+        else if (action >= BEAT) action = 0;
         page = ACTIONS; action_confirm = 0; seq_down = edit_down = 0;
         goto controls_done;
     }
@@ -2108,7 +2249,16 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
         goto controls_done;
     }
     if (page == ACTIONS) {
-        int move = controls->encoders[6] + controls->encoders[3];
+        if (action >= action_count()) action = action_confirm = 0;
+        if (action == EUCLID && (controls->encoders[2] || controls->encoders[3] ||
+                                 controls->encoders[4] || controls->encoders[5])) {
+            eu_steps = clamp((int)eu_steps + controls->encoders[3], 1, GROOVE_STEPS);
+            eu_hits = clamp((int)eu_hits + controls->encoders[2], 0, eu_steps);
+            eu_rot = clamp((int)eu_rot + controls->encoders[4], 0, eu_steps - 1);
+            select_lane(clamp((int)drum + controls->encoders[5], 0, groove_pad_count(track) - 1));
+            action_confirm = 0;
+        }
+        int move = controls->encoders[6] + (action == EUCLID ? 0 : controls->encoders[3]);
         int paging = !!(pressed & BUTTON(OCT_UP)) - !!(pressed & BUTTON(OCT_DOWN));
         if (move || paging) {
             cursor = (unsigned)clamp((int)cursor + move + paging * 16, 0,
@@ -2117,20 +2267,26 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
         }
         for (unsigned i = 0; i < 16; ++i)
             if ((key_down & ~blocked_keys) & (1U << white_keys[i])) {
-                cursor = (cursor & ~15U) + i;
+                if (groove_pad_count(track) && (controls->buttons & BUTTON(SEQ)) && i >= 4 && i <= 7) {
+                    static const uint8_t tools[] = {RANDOM_BEAT, COOK, BEAT, EUCLID};
+                    action = tools[i - 4];
+                } else cursor = (cursor & ~15U) + i;
                 step_follow = action_confirm = 0;
             }
         if (controls->encoders[0]) {
-            action = (unsigned)clamp((int)action + controls->encoders[0], 0, ACTION_COUNT - 1);
+            action = (unsigned)clamp((int)action + controls->encoders[0], 0, action_count() - 1);
             action_confirm = 0;
         }
         if (pressed & BUTTON(SAVE)) {
             int r = 0;
             unsigned operation = action;
-            unsigned destructive = (action >= 7 && action <= 13) || action == 16;
+            unsigned destructive = (action >= 7 && action <= 13) || action == 16 || action >= BEAT;
             if (destructive && !action_confirm) { action_confirm = 1; goto controls_done; }
             action_confirm = 0;
-            if (action <= 1) { page = STEPS; seq_page = action + 1; step_follow = 0; cache->shown_page = ~0U; }
+            if (action >= BEAT) {
+                r = drum_tool(action, now);
+                if (!r) { page = music_page = STEPS; seq_page = 0; step_follow = 0; }
+            } else if (action <= 1) { page = STEPS; seq_page = action + 1; step_follow = 0; cache->shown_page = ~0U; }
             else if (action <= 4) {
                 r = groove_edit_copy(track, cursor, action - 2);
                 if (!r) action += 3; /* Select the matching paste command. */
@@ -2276,7 +2432,7 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
                 if (page == STEPS) {
                     unsigned next = (unsigned)clamp((int)seq_page + controls->encoders[1], 0, 7);
                     struct groove_view v = {0}; groove_get_view(track, cursor, &v);
-                    int move = controls->encoders[6] + (!next ? controls->encoders[3] : 0);
+                    int move = controls->encoders[6] + (!next ? controls->encoders[groove_pad_count(track) ? 4 : 3] : 0);
                     if (next != seq_page || move || oct_delta) {
                         move_step(&v, move, oct_delta);
                         if (move) writing = 0;
@@ -2444,9 +2600,8 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
                             if (writing) groove_edit_seek(track, cursor);
                         }
                     } else if (groove_pad_count(track) != 0) {
-                        drum = (unsigned)clamp((int)drum + controls->encoders[4], 0,
-                                               (int)groove_pad_count(track) - 1);
-                        selected_note = groove_pad_note(track, drum);
+                        select_lane(clamp((int)drum + controls->encoders[page == STEPS ? 3 : 4], 0,
+                                          (int)groove_pad_count(track) - 1));
                     } else if (page == STEPS) {
                         struct groove_view selected = {0};
                         groove_get_view(track, cursor, &selected);
@@ -2536,6 +2691,10 @@ controls_done:
         struct groove_view view = {0};
         groove_get_view(track, cursor, &view);
         unsigned first = step_first(&view);
+        if (groove_pad_count(track)) {
+            for (unsigned r = 0; r < groove_pad_count(track) && r < 11; ++r)
+                if ((key_down & keys) & (1U << lane_key(r))) select_lane(r);
+        }
         for (unsigned i = 0; i < 16; ++i)
             if ((key_down & keys) & (1U << white_keys[i])) {
                 if (seq_page == 1 || seq_page == 3) { cursor = first + i; step_follow = 0; }
@@ -2717,6 +2876,7 @@ int groove_screen_open(unsigned target)
         if (!parameter_page(page)) subpage_return = page;
     } else advanced_edit = !quick && (target == FM_EDIT || target == TONE_EDIT);
     page = target;
+    if (target == ACTIONS) action = groove_pad_count(track) ? BEAT : 0;
     if (target == STEP_EDIT || target == RHYTHM) { page = STEPS; seq_page = target == STEP_EDIT ? 1 : 2; step_follow = 0; }
     else if (page == STEPS) seq_page = 0;
     if (page == ARP_EDIT) arp_page = 0;
@@ -2872,12 +3032,14 @@ unsigned groove_screen_web_first(void)
 {
     struct groove_view v; groove_get_view(track, cursor, &v); return step_first(&v);
 }
-int groove_screen_web_step(unsigned step, unsigned toggle)
+int groove_screen_web_step(unsigned step, unsigned toggle, unsigned lane)
 {
     struct groove_view v; groove_get_view(track, cursor, &v);
-    if ((page != OVERVIEW && page != STEPS) || step >= v.sequence_length || toggle > 1) return -1;
+    if ((page != OVERVIEW && page != STEPS) || step >= v.sequence_length || toggle > 1 ||
+        lane > groove_pad_count(track)) return -1;
     if (!release_keys()) return -1;
     blocked_keys |= previous_keys;
+    if (lane) select_lane(lane - 1);
     writing = 0; step_follow = 0; cursor = step;
     if (page == OVERVIEW) seq_page = 0;
     page = music_page = STEPS;

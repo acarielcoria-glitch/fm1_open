@@ -15,6 +15,29 @@ Trabajá en [desarrollo](https://github.com/acarielcoria-glitch/fm1_open/tree/de
 
 Una primera prueba sencilla sería cambiar el color de `--accent` en la plantilla y comparar el resultado en dos anchos de ventana. No edites `build/preview/index.html` directamente porque se regenera. Mantené el FM1 desconectado y evitá los controles de conexión, escritura y actualización.
 
+## Secuenciador de batería de Ariel
+
+Esta adaptación toma como referencia la [grilla de Felucca](https://fuleo.github.io/fm1-guide/felucca.html) y sus [herramientas de ritmo](https://github.com/hugelton/Felucca/blob/main/firmware/src/ui_tools.c). Usa el motor y el formato de proyectos de FM1 Open. Los resultados aleatorios pueden diferir de Felucca.
+
+1. En una vista previa nueva y sin dispositivo, elegí una pista con **DRUM 808** (11 filas) o **SAMPLER** (8 filas). Cambiar una pista melódica a batería puede borrar los pasos incompatibles. Probá en un proyecto de prueba.
+2. Pulsá **SEQ**. En la primera página, K2 o las teclas negras seleccionan una fila. K3 mueve el cursor. Las 16 teclas blancas alternan golpes. En el navegador también podés pulsar la celda directamente o moverte con flechas y pulsar Enter.
+3. Usá **OCT− / OCT+** para cambiar de página de 16 pasos, hasta 64 según la longitud del patrón. Las otras páginas de parámetros siguen accesibles con ALGORITHM. Desactivá REC para editar con las teclas.
+4. Mantené **SEQ** unos 600 ms hasta ver el menú. Elegí una herramienta con SELECT. También podés mantener SEQ y usar las teclas blancas 5 a 8 una vez abierto el menú. En la web también podés entrar por **More editing → Copy & more**.
+5. Revisá la selección. Pulsá **SAVE del panel virtual** dos veces para aplicar el cambio en memoria. HOME cancela la confirmación. No uses **Save to device**. Para deshacer la última operación, abrí de nuevo el menú, elegí **UNDO / REDO** y pulsá SAVE una vez.
+
+| Tecla blanca con SEQ | Herramienta | Efecto sobre el bucle activo |
+| --- | --- | --- |
+| 5 | RANDOM | Genera un patrón nuevo con bombo, caja, hi-hat y otros golpes. |
+| 6 | COOK | Hace pequeñas variaciones, conservando el bombo inicial si lo había. |
+| 7 | BEAT | Reemplaza el ritmo con bombo en 1, 5, 9 y 13, caja en 5 y 13 y hi-hat en los pasos impares. |
+| 8 | EUCLID | Reescribe solo la fila elegida. K1 ajusta golpes, K2 la longitud del ciclo, K3 la rotación y K4 la fila. |
+
+Ejemplo para probar EUCLID sobre BEAT en la 808: elegí CLAP con K4, ajustá 3 golpes, 8 pasos y rotación 1. Vas a ver golpes en 2, 5 y 8, repetidos en 10, 13 y 16. Las demás filas conservan el ritmo.
+
+La pantalla y las acciones están en `app/screen.c`. El simulador usa `web/engine/Simulator.c` y `sdk/Simulator.js`. Si modificás este último, actualizá su SHA-256 en `sdk/manifest.json`. Después de compilar la web, con Node.js instalado ejecutá `node --test tests/drum-grid.test.js`. Esta versión se probó en simulación. Queda pendiente validar la compilación y el funcionamiento en hardware.
+
+Para probar sin cambiar el motor de ninguna pista, empezá en el proyecto inicial UNTITLED con **Track 8 → Step sequencer** para la 808 o **Track 5 → Step sequencer** para el sampler.
+
 ## Mapa del proyecto
 
 - **app/** contiene la lógica en C de proyectos, MIDI, pantalla, presets y muestras. **board/** controla el hardware y **synth/** define interfaces y parámetros de síntesis.
