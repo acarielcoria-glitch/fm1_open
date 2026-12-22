@@ -27,6 +27,88 @@ static uint32_t clock_seen, clock_phase;
 static uint32_t resume_phase;
 static unsigned clock_first, resume_first, master_running;
 static uint32_t dropped;
+
+/* Deferred NRPN input. MIDI receive callbacks run on the routing task and
+ * must not edit instruments; the control task drains this single-producer
+ * queue from groove_midi_poll(). */
+enum { CC_QUEUE = 64, CC_QUEUE_MASK = CC_QUEUE - 1 };
+struct cc_events { volatile uint32_t read, write, lost, seen; uint32_t data[CC_QUEUE]; };
+struct nrpn_state { uint8_t msb, lsb, data_msb, selected; };
+static struct cc_events cc_events;
+static struct nrpn_state nrpn[16];
+
+static void queue_cc(unsigned channel, unsigned cc, unsigned value)
+{
+    unsigned w = cc_events.write;
+    if (w - cc_events.read == CC_QUEUE) { ++cc_events.lost; return; }
+    cc_events.data[w & CC_QUEUE_MASK] = channel | (cc << 4) | (value << 11);
+    barrier();
+    cc_events.write = w + 1U;
+}
+static void apply_nrpn(unsigned channel, unsigned parameter, unsigned value)
+{
+    if (parameter > 148U) return;
+    for (unsigned track = 0; track < GROOVE_TRACKS; ++track) {
+        if (groove_track_role(track) == GROOVE_TRACK_OFF ||
+            groove_midi_input_channel(track) != channel ||
+            groove_source_type(track) != GROOVE_DX7)
+            continue;
+        uint8_t patch[156];
+        struct groove_fm_controls controls;
+        if (groove_fm_copy(track, patch, &controls)) continue;
+        if (parameter < 145U) {
+            int delta = (int)value - (int)patch[parameter];
+            if (delta) groove_fm_edit(track, parameter, delta);
+        } else {
+            unsigned envelope = parameter - 145U;
+            unsigned target = (value * 100U + 63U) / 127U;
+            int delta = (int)target - (int)controls.envelope[envelope];
+            if (delta) groove_adsr_edit(track, envelope, delta);
+            else if (!controls.enabled) groove_adsr_enable(track, 1);
+        }
+    }
+}
+static void receive_cc(unsigned channel, unsigned cc, unsigned value)
+{
+    struct nrpn_state *state = &nrpn[channel];
+    if (cc == 101U || cc == 100U) {
+        /* RPN selection cancels NRPN interpretation on this channel. */
+        state->selected = 0;
+        return;
+    }
+    if (cc == 99U) state->msb = (uint8_t)value;
+    else if (cc == 98U) state->lsb = (uint8_t)value;
+    else if (cc == 6U || cc == 38U) {
+        if (!state->selected) return;
+        unsigned parameter = ((unsigned)state->msb << 7) | state->lsb;
+        if (cc == 6U) {
+            state->data_msb = (uint8_t)value;
+            apply_nrpn(channel, parameter, value);
+        } else {
+            unsigned data14 = ((unsigned)state->data_msb << 7) | value;
+            unsigned scaled = (data14 * 127U + 8191U) / 16383U;
+            apply_nrpn(channel, parameter, scaled);
+        }
+        return;
+    }
+    state->selected = state->msb != 127U && state->lsb != 127U;
+}
+static void poll_cc_input(void)
+{
+    if (cc_events.lost != cc_events.seen) {
+        dropped += cc_events.lost - cc_events.seen;
+        cc_events.seen = cc_events.lost;
+    }
+    for (unsigned work = 0; work < CC_QUEUE; ++work) {
+        unsigned r = cc_events.read;
+        if (r == cc_events.write) break;
+        barrier();
+        uint32_t event = cc_events.data[r & CC_QUEUE_MASK];
+        barrier();
+        cc_events.read = r + 1U;
+        receive_cc(event & 15U, (event >> 4) & 127U, (event >> 11) & 127U);
+    }
+}
 /* Boards with independent held-key state discard its old MIDI ownership when
  * routing changes. FM1's common panel already retries released keys itself. */
 extern void groove_midi_panel_reset(void) __attribute__((weak));
@@ -94,6 +176,8 @@ void groove_midi_init(void)
 {
     memset(events, 0, sizeof events); memset(output, 0, sizeof output);
     groove_midi_defaults(&config);
+    memset(&cc_events, 0, sizeof cc_events); memset(nrpn, 0, sizeof nrpn);
+    for (unsigned ch = 0; ch < 16; ++ch) nrpn[ch].msb = nrpn[ch].lsb = 127;
     ready_seen = dropped = clock_seen = 0; groove_midi_clock_reset();
 }
 unsigned groove_midi_setting(unsigned track, unsigned parameter)
@@ -219,6 +303,7 @@ static void release_owner(unsigned owner, unsigned ports)
 }
 void groove_midi_poll(void)
 {
+    poll_cc_input();
     unsigned ready = fm1_midi_ready_ports();
     for (unsigned p = 0; p < 3; ++p) {
         if ((ready_seen & ~ready) & (1U << p)) recover(p);
@@ -322,6 +407,9 @@ void fm1_app_midi_received(unsigned source, const uint8_t *m, size_t n)
     unsigned clock = m[0] == 0xf8 || m[0] == 0xfa || m[0] == 0xfb || m[0] == 0xfc || m[0] == 0xf2;
     if (clock && !groove_midi_clock_accept(source, m[0])) return;
     (void)fm1_midi_post(m, n);
+    if ((m[0] & 0xf0U) == 0xb0U && n == 3 &&
+        (m[1] == 99U || m[1] == 98U || m[1] == 6U || m[1] == 38U || m[1] == 101U || m[1] == 100U))
+        queue_cc(m[0] & 15U, m[1], m[2]);
     if (m[0] == 0xff) enqueue(2, 0, (config.flags | config.thru) & 7U, 0xff, 0, 0);
     if (((config.thru >> 3) & 3U) == source && m[0] != 0xff && (m[0] < 0xf0 || clock)) {
         unsigned ports = config.thru & 7U & ~(1U << source) & fm1_midi_output_ports();
