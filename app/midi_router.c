@@ -45,6 +45,16 @@ static void queue_cc(unsigned channel, unsigned cc, unsigned value)
     barrier();
     cc_events.write = w + 1U;
 }
+static unsigned fm_parameter_max(unsigned parameter)
+{
+    static const uint8_t op_max[21] = {
+        99,99,99,99,99,99,99,99,99,99,99,3,3,7,3,7,99,1,31,99,14
+    };
+    static const uint8_t global_max[19] = {
+        99,99,99,99,99,99,99,99,31,7,1,99,99,99,99,1,5,7,48
+    };
+    return parameter < 126U ? op_max[parameter % 21U] : global_max[parameter - 126U];
+}
 static void apply_nrpn(unsigned channel, unsigned parameter, unsigned value)
 {
     if (parameter > 148U) return;
@@ -57,7 +67,8 @@ static void apply_nrpn(unsigned channel, unsigned parameter, unsigned value)
         struct groove_fm_controls controls;
         if (groove_fm_copy(track, patch, &controls)) continue;
         if (parameter < 145U) {
-            int delta = (int)value - (int)patch[parameter];
+            unsigned target = (value * fm_parameter_max(parameter) + 63U) / 127U;
+            int delta = (int)target - (int)patch[parameter];
             if (delta) groove_fm_edit(track, parameter, delta);
         } else {
             unsigned envelope = parameter - 145U;
