@@ -76,8 +76,8 @@ static void receive_cc(unsigned channel, unsigned cc, unsigned value)
         state->selected = 0;
         return;
     }
-    if (cc == 99U) state->msb = (uint8_t)value;
-    else if (cc == 98U) state->lsb = (uint8_t)value;
+    if (cc == 99U) { state->msb = (uint8_t)value; state->selected = state->msb != 127U && state->lsb != 127U; }
+    else if (cc == 98U) { state->lsb = (uint8_t)value; state->selected = state->msb != 127U && state->lsb != 127U; }
     else if (cc == 6U || cc == 38U) {
         if (!state->selected) return;
         unsigned parameter = ((unsigned)state->msb << 7) | state->lsb;
